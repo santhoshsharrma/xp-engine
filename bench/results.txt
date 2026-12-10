@@ -1,0 +1,12 @@
+================ RANK BENCHMARK ================
+Users: 1,000,001 | rank samples: 2,000 | top-10 runs: 500
+Machine: Windows 11, 16 cores, Java 26.0.2
+(Postgres and Redis run in Docker on this same machine; fill in CPU/RAM by hand.)
+
+Rank lookup  - Postgres (indexed COUNT)  p50   31.182 ms | p99   38.235 ms | mean   30.990 ms
+Rank lookup  - Redis    (ZREVRANK)      p50    1.537 ms | p99    2.254 ms | mean    1.565 ms
+Rank speed-up at p50: 20.3x | at p99: 17.0x
+
+Top-10       - Postgres (ORDER BY LIMIT)  p50    1.263 ms | p99    1.776 ms | mean    1.292 ms
+Top-10       - Redis    (ZREVRANGE)       p50    1.306 ms | p99    1.934 ms | mean    1.349 ms
+Rank agreement: 1 of 2000 samples differ (ties are the only legitimate cause)
