@@ -18,8 +18,8 @@ The interesting part is not the happy path. It is what happens when a phone retr
 |---|---|
 | **Exactly one award per event** | 50 parallel retries of one event produced 1 award and 49 duplicates (JUnit test). |
 | **No lost updates** | 50 parallel distinct events for one user produced the exact expected total of 2,500 XP. |
-| **Fast ranks at scale** | On 1M users, Redis `ZREVRANK` answered at **p50 1.5 ms / p99 2.4 ms** versus **32.0 ms / 41.2 ms** for an indexed PostgreSQL count (about 21x faster at p50). |
-| **Survives a cache outage** | With Redis stopped, XP is still awarded and `rank` comes back `null`. A rebuild restores a 1M-user leaderboard from PostgreSQL in **8.1 s**. |
+| **Fast ranks at scale** | On 1M users, Redis `ZREVRANK` answered at **p50 1.5 ms / p99 2.3 ms** versus **31.2 ms / 38.2 ms** for an indexed PostgreSQL count (about 20x faster at p50). |
+| **Survives a cache outage** | With Redis stopped, XP is still awarded and `rank` comes back `null`. A rebuild restores a 1M-user leaderboard from PostgreSQL in about 8 s. |
 | **Tamper-proof XP** | The client sends an event type, never an amount. |
 
 ## Table of contents
@@ -308,15 +308,17 @@ After the rebuild, the leaderboard matches PostgreSQL again. If the rebuild call
 2. **50 different events in parallel for one user** results in an exact total of 2,500 XP and 50 rows, so no update was lost.
 3. **Redis key deleted before a retry** still blocks the duplicate, which proves the PostgreSQL constraint works as the backstop.
 
+Redis-outage behavior (XP still awarded, `rank` null, leaderboard restored by a rebuild) was verified manually with the [failure drill](#6-try-the-failure-drill).
 
 ## Benchmark: rank lookup at 1M users
 
-**Question:** How long does “what is this player's rank?” take when a million players are competing?
+**Question:** How long does "what is this player's rank?" take when a million players are competing?
 
 ### Method
 
-- **Dataset:** 1,000,001 users — 1,000,000 seeded by `bench/seed.sql` (IDs 1000 to 1000,999, random XP up to 1e9) plus one hand-made test user, loaded into PostgreSQL and then into Redis.
+- **Dataset:** 1,000,001 users: 1,000,000 seeded by `bench/seed.sql` (IDs 1,000 to 1,000,999, random XP up to 1e9) plus one hand-made test user, loaded into PostgreSQL and then into Redis.
 - **Rank lookups:** 2,000 randomly chosen users, queried one at a time after 300 unmeasured warm-up lookups.
+- **Top-10 lookups:** 500 runs per system.
 - **PostgreSQL:** `SELECT COUNT(*) + 1 FROM users WHERE total_xp > (SELECT total_xp FROM users WHERE id = ?)` with an index on `total_xp`.
 - **Redis:** `ZREVRANK` on the sorted set.
 - **Percentiles:** Calculated from sorted raw timings, not averages.
@@ -326,19 +328,19 @@ After the rebuild, the leaderboard matches PostgreSQL again. If the rebuild call
 
 | Query | p50 | p99 | Mean |
 |---|---:|---:|---:|
-| Rank, PostgreSQL (indexed `COUNT`) | 31.983 ms | 40.909 ms | 32.194 ms |
-| Rank, Redis (`ZREVRANK`) | **1.556 ms** | **2.511 ms** | **1.619 ms** |
-| **Rank speed-up** | **20.6×** | **16.3×** | — |
-| Top-10, PostgreSQL (`ORDER BY ... LIMIT 10`) | 1.264 ms | 2.192 ms | 1.320 ms |
-| Top-10, Redis (`ZREVRANGE`) | 1.282 ms | 2.227 ms | 1.346 ms |
+| Rank, PostgreSQL (indexed `COUNT`) | 31.182 ms | 38.235 ms | 30.990 ms |
+| Rank, Redis (`ZREVRANK`) | **1.537 ms** | **2.254 ms** | **1.565 ms** |
+| **Rank speed-up** | **20.3×** | **17.0×** | n/a |
+| Top-10, PostgreSQL (`ORDER BY ... LIMIT 10`) | 1.263 ms | 1.776 ms | 1.292 ms |
+| Top-10, Redis (`ZREVRANGE`) | 1.306 ms | 1.934 ms | 1.349 ms |
 
-The table shows one run. The raw output is available in [`bench/results.txt`](bench/results.txt). Timings vary between runs, so treat the speed-up as approximately **20× at p50**, not an exact guarantee.
+The table shows one run. The raw output is in [`bench/results.txt`](bench/results.txt). Timings vary between runs, so treat the speed-up as approximately **20× at p50**, not an exact guarantee.
 
 ### What this tells you
 
-- PostgreSQL rank lookup uses a count of users with higher XP. Redis retrieves a player's position directly from a sorted set, making it substantially faster in this benchmark.
-- Redis rank lookups were **20.6× faster at p50** and **16.3× faster at p99** than the PostgreSQL query in this run.
-- Top-10 query latency was nearly identical on both systems. Redis's main performance advantage here is per-user rank lookup, not top-N retrieval.
+- PostgreSQL computes a rank by counting users with higher XP. Redis reads a player's position directly from a sorted set, which is substantially faster in this benchmark.
+- Redis rank lookups were **20.3× faster at p50** and **17.0× faster at p99** than the PostgreSQL query in this run.
+- Top-10 latency was nearly identical on both systems (PostgreSQL was marginally faster in this run). Redis's advantage here is per-user rank lookup, not top-N retrieval.
 - The design keeps PostgreSQL as the source of truth for durability and Redis as a rebuildable leaderboard cache for fast rank lookups.
 
 ### Limits of this measurement
@@ -346,7 +348,7 @@ The table shows one run. The raw output is available in [`bench/results.txt`](be
 - One machine, with the app, PostgreSQL and Redis sharing CPU and memory. Absolute timings will differ elsewhere.
 - Lookups run sequentially in a single thread. This measures latency, not behavior under heavy parallel load.
 - Random XP values over a wide range make ties relatively rare. Real populations with many tied scores may behave differently.
-- The latest run reported **0 rank differences across 2,000 sampled users**. This does not establish that ties can never cause rank differences; PostgreSQL and Redis can handle tied scores differently.
+- **Rank agreement:** in this run, 1 of 2,000 sampled users had a different rank in PostgreSQL and Redis. Ties are the expected cause, because PostgreSQL's count gives tied players the same rank while Redis orders tied scores by member name. That specific user was not individually inspected.
 
 ### Reproduce
 
@@ -362,24 +364,28 @@ mvn test -Dtest=RankBenchmarkTest
 ```
 
 The benchmark disables the scheduled rebuild for its own run so that a background rebuild cannot interfere with the timings. The first run also loads the leaderboard into Redis.
+
 ## Load test
 
+Local run against the running API, script in [`bench/load.js`](bench/load.js), raw output in [`bench/load-results.txt`](bench/load-results.txt):
 
-Local run against the running API, script in [`bench/load.js`](bench/load.js):
+```bash
+k6 run bench/load.js
+```
 
-### Latest k6 Load Test Results
-
-- **Virtual users:** 50
-- **Duration:** 2 minutes
-- **Total requests:** 107,894
-- **Throughput:** 899.1 requests/second
-- **Average latency:** 41.58 ms
-- **Median latency (p50):** 45.77 ms
-- **p95 latency:** 60.55 ms
-- **Failed HTTP requests:** 0%
-- **Successful checks:** 107,894 / 107,894 (100%)
-
-Tested locally using `k6 run bench/load.js`.
+| Metric | Result |
+|---|---|
+| Virtual users | Ramping up to 50 (3 stages) |
+| Duration | 2 minutes |
+| Total requests | 110,172 |
+| Throughput | 918.1 requests/second |
+| Average latency | 40.71 ms |
+| Median latency (p50) | 45.53 ms |
+| p90 latency | 54.14 ms |
+| p95 latency | 57.62 ms |
+| Max latency | 252.03 ms |
+| Failed HTTP requests | 0% |
+| Successful checks | 110,172 / 110,172 (100%) |
 
 These numbers describe a local environment (API, PostgreSQL, Redis and the load generator on one machine). They are not a capacity claim for production.
 
@@ -404,8 +410,9 @@ xp-engine/
 ├── pom.xml
 ├── bench/
 │   ├── seed.sql                       seeds 1M users for the rank benchmark
-│   ├── load.js                        load-test script
-│   └── results.txt                    raw output of the benchmark run above
+│   ├── load.js                        k6 load-test script
+│   ├── results.txt                    raw output of the rank benchmark run above
+│   └── load-results.txt               raw output of the k6 run above
 └── src/
     ├── main/
     │   ├── java/com/xpengine/
@@ -458,7 +465,7 @@ Fewer than 100,000 users are in the database. Run the seed script first.
 - The benchmark and load test ran on one laptop, as described above.
 - No authentication or rate limiting. The admin rebuild endpoint is open.
 - An unknown `userId` returns a 500 instead of a 404.
-- Redis orders tied scores by member name, so tied players can get different ranks from it.
+- Redis orders tied scores by member name, so tied players can get different ranks from it. This is the likely cause of the 1-in-2,000 rank difference in the benchmark.
 
 **Roadmap**
 
@@ -470,4 +477,4 @@ Fewer than 100,000 users are in the database. Run the seed script first.
 ## Author
 
 **Santhosh Sharma**
-[GitHub](https://github.com/santhoshsharrma) · [LinkedIn](https://linkedin.com/in/santhoshsharma)
+[Portfolio](https://santhoshsharrma.me) · [LinkedIn](https://linkedin.com/in/santhoshsharma)
